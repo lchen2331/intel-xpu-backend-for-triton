@@ -95,6 +95,96 @@ def test_wait_on_sycl_queue_error(device):
         driver.active.utils.wait_on_sycl_queue("invalid_queue_pointer")
 
 
+def test_cooperative_launch_contract(device):
+    @triton.jit
+    def set_first_value(out):
+        pid = tl.program_id(0)
+        tl.store(out, 1, mask=pid == 0)
+
+    out = torch.zeros(1, dtype=torch.int32, device=device)
+    cooperative = set_first_value.warmup(out, grid=(1, ), num_warps=1, launch_cooperative_grid=True)
+    cooperative._init_handles()
+    stream = driver.active.get_current_stream(driver.active.get_current_device())
+
+    assert cooperative.run.launch_cooperative_grid
+    max_groups = cooperative.run.get_max_cooperative_group_count(stream, cooperative.function)
+    assert cooperative.run.get_max_cooperative_group_count(stream, cooperative.function) == max_groups
+    assert len(cooperative.run._max_cooperative_group_counts) == 1
+    # This must exercise a genuinely multi-work-group cooperative launch.  A
+    # range-dimension mismatch in the SYCL/UR query used to fail internally and
+    # return the conservative fallback value 1, which a > 0 assertion missed.
+    assert max_groups > 1
+
+    cooperative[(2, 1, 1)](out)
+    torch.xpu.synchronize()
+    assert out.item() == 1
+
+    outputs = [torch.zeros_like(out), torch.zeros_like(out)]
+    streams = [torch.xpu.Stream(), torch.xpu.Stream()]
+    for output, xpu_stream in zip(outputs, streams):
+        with torch.xpu.stream(xpu_stream):
+            raw_stream = driver.active.get_current_stream(driver.active.get_current_device())
+            cooperative[(1, 1, 1)](output, stream=raw_stream)
+    for xpu_stream in streams:
+        xpu_stream.synchronize()
+    assert [output.item() for output in outputs] == [1, 1]
+
+    with pytest.raises(
+        OutOfResources,
+        match=r"cooperative grid groups \(invalid configuration\)",
+    ):
+        cooperative[(max_groups + 1, 1, 1)](out)
+
+    # The capacity check must not change ordinary launch behavior.
+    ordinary = set_first_value.warmup(out, grid=(1, ), num_warps=1, launch_cooperative_grid=False)
+    assert not ordinary.run.launch_cooperative_grid
+    ordinary[(max_groups + 1, 1, 1)](out)
+    torch.xpu.synchronize()
+
+
+def test_cooperative_group_count_accounts_for_shared_memory(device):
+    @triton.jit
+    def reduction(output, source, BLOCK: tl.constexpr):
+        offsets = tl.arange(0, BLOCK)
+        values = tl.load(source + offsets)
+        tl.store(output, tl.sum(values))
+
+    output = torch.zeros(1, dtype=torch.float32, device=device)
+    source = torch.ones(1024, dtype=torch.float32, device=device)
+    compiled = reduction.warmup(
+        output,
+        source,
+        BLOCK=1024,
+        grid=(1, ),
+        num_warps=8,
+        launch_cooperative_grid=True,
+    )
+    compiled._init_handles()
+    assert compiled.run.shared > 0
+
+    device_id = driver.active.get_current_device()
+    stream = driver.active.get_current_stream(device_id)
+    small_slm_max_groups = compiled.run.get_max_cooperative_group_count(stream, compiled.function)
+    device_properties = driver.active.utils.get_device_properties(device_id)
+    large_slm = device_properties["max_shared_mem"] // 2
+    large_slm_max_groups = driver.active.utils.get_max_cooperative_group_count(
+        stream,
+        compiled.function,
+        compiled.run.num_warps,
+        compiled.run.threads_per_warp,
+        large_slm,
+    )
+
+    assert large_slm > compiled.run.shared
+    assert large_slm_max_groups < small_slm_max_groups
+
+    # The queue-specific SYCL query passes dynamic SLM as query metadata, so a
+    # different queried size must not change the launch kernel's actual SLM.
+    compiled[(1, 1, 1)](output, source)
+    torch.xpu.synchronize()
+    assert output.item() == 1024
+
+
 def test_has_opencl_extension_error(device):
     device_idx = torch.xpu.current_device()
     device_id = extension_utils.get_device_id(device_idx)

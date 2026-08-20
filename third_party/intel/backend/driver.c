@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1079,12 +1080,63 @@ static inline uintptr_t alignUp(uintptr_t value, size_t alignment) {
   return (value + alignment - 1) & ~(uintptr_t)(alignment - 1);
 }
 
+static uint32_t getMaxCooperativeGroupCount(sycl::queue &stream,
+                                            sycl::kernel &kernel,
+                                            size_t local_size,
+                                            size_t shared_memory) {
+  // The Level Zero UR adapter accounts for this dynamic SLM query argument;
+  // see intel/llvm#22964.  Do not mutate the launch kernel's native state.
+  return kernel.ext_oneapi_get_info<
+      sycl::ext::oneapi::experimental::info::kernel_queue_specific::
+          max_num_work_groups>(stream, sycl::range<1>(local_size), shared_memory);
+}
+
+extern "C" EXPORT_FUNC PyObject *
+get_max_cooperative_group_count(PyObject *args) {
+  PyObject *py_obj_stream;
+  PyObject *py_kernel;
+  int num_warps;
+  int threads_per_warp;
+  int shared_memory;
+  if (!PyArg_ParseTuple(args, "OOiii", &py_obj_stream, &py_kernel, &num_warps,
+                        &threads_per_warp, &shared_memory)) {
+    return NULL;
+  }
+  if (num_warps <= 0 || threads_per_warp <= 0 || shared_memory < 0) {
+    PyErr_SetString(PyExc_ValueError,
+                    "invalid cooperative launch resource parameters");
+    return NULL;
+  }
+
+  void *pStream = PyLong_AsVoidPtr(py_obj_stream);
+  if (pStream == nullptr) {
+    return NULL;
+  }
+  sycl::kernel *kernel_ptr = reinterpret_cast<sycl::kernel *>(
+      PyCapsule_GetPointer(py_kernel, "kernel"));
+  if (kernel_ptr == nullptr) {
+    return NULL;
+  }
+
+  try {
+    uint32_t max_groups = getMaxCooperativeGroupCount(
+        *reinterpret_cast<sycl::queue *>(pStream), *kernel_ptr,
+        static_cast<size_t>(num_warps) * threads_per_warp, shared_memory);
+    return PyLong_FromUnsignedLong(max_groups);
+  } catch (const std::exception &e) {
+    PyErr_SetString(PyExc_RuntimeError, e.what());
+    return NULL;
+  }
+}
+
 static void sycl_kernel_launch(uint32_t gridX, uint32_t gridY, uint32_t gridZ,
                                int num_warps, int threads_per_warp,
                                int shared_memory, sycl::queue &stream,
-                               sycl::kernel &kernel_ptr, void *global_scratch,
-                               void *profile_scratch, uint32_t num_params,
-                               void **params, uint8_t *extractor_data) {
+                               sycl::kernel &kernel_ptr,
+                               bool launch_cooperative_grid,
+                               void *global_scratch, void *profile_scratch,
+                               uint32_t num_params, void **params,
+                               uint8_t *extractor_data) {
 
 #if defined(TRITON_INTEL_INJECT_PYTORCH)
   std::string kernel_name =
@@ -1145,6 +1197,8 @@ static void sycl_kernel_launch(uint32_t gridX, uint32_t gridY, uint32_t gridZ,
               << ", y:" << local_range_y << ", z:" << local_range_z << "]"
               << std::endl;
     std::cout << "  shared_memory: " << shared_memory << std::endl;
+    std::cout << "  launch_cooperative_grid: " << launch_cooperative_grid
+              << std::endl;
 
     for (uint32_t idx = 0; idx < num_params - 2; ++idx)
       printScalarArgByType(idx, params[idx], extractor_data[idx]);
@@ -1158,6 +1212,18 @@ static void sycl_kernel_launch(uint32_t gridX, uint32_t gridY, uint32_t gridZ,
          "number of kernel param not matched");
   // Submit the imported kernel.
   auto cgf = [&](sycl::handler &cgh) {
+    auto launch_kernel = [&]() {
+      if (launch_cooperative_grid) {
+        namespace syclex = sycl::ext::oneapi::experimental;
+        auto properties = syclex::properties{syclex::use_root_sync};
+        // use_root_sync maps to a Level Zero cooperative launch descriptor.
+        syclex::nd_launch(cgh,
+                          syclex::launch_config{parallel_work_size, properties},
+                          kernel_ptr);
+      } else {
+        cgh.parallel_for(parallel_work_size, kernel_ptr);
+      }
+    };
     // Set kernel arguments dynamically using extractor type information
     for (uint32_t idx = 0; idx < num_params - 2; ++idx) {
       setScalarArgByType(cgh, idx, params[idx], extractor_data[idx]);
@@ -1169,12 +1235,16 @@ static void sycl_kernel_launch(uint32_t gridX, uint32_t gridY, uint32_t gridZ,
       using share_mem_t = sycl::local_accessor<int8_t, 1>;
       share_mem_t local_buffer = share_mem_t(shared_memory, cgh);
       cgh.set_arg(num_params, local_buffer);
-      cgh.parallel_for(parallel_work_size, kernel_ptr);
+      launch_kernel();
     } else {
-      cgh.parallel_for(parallel_work_size, kernel_ptr);
+      launch_kernel();
     }
   };
-  auto event = stream.submit(cgf);
+  try {
+    auto event = stream.submit(cgf);
+  } catch (const sycl::exception &e) {
+    zeConstructError(__FILE__, __LINE__, e.what());
+  }
 }
 // end sycl
 
@@ -1312,6 +1382,7 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
   int gridX, gridY, gridZ;
   PyObject *py_obj_stream;
   PyObject *py_kernel;
+  int launch_cooperative_grid;
   PyObject *kernel_metadata = NULL;
   PyObject *launch_metadata = NULL;
   PyObject *launch_enter_hook = NULL;
@@ -1322,10 +1393,11 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
   Py_buffer signature;
   PyObject *kernel_args = NULL;
 
-  if (!PyArg_ParseTuple(args, "iiiOOOOOOOy*O", &gridX, &gridY, &gridZ,
-                        &py_obj_stream, &py_kernel, &kernel_metadata,
-                        &launch_metadata, &launch_enter_hook, &launch_exit_hook,
-                        &arg_annotations, &signature, &kernel_args)) {
+  if (!PyArg_ParseTuple(args, "iiiOOpOOOOOy*O", &gridX, &gridY, &gridZ,
+                        &py_obj_stream, &py_kernel, &launch_cooperative_grid,
+                        &kernel_metadata, &launch_metadata, &launch_enter_hook,
+                        &launch_exit_hook, &arg_annotations, &signature,
+                        &kernel_args)) {
     return NULL;
   }
 
@@ -1435,8 +1507,9 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
 
   Py_BEGIN_ALLOW_THREADS;
   sycl_kernel_launch(gridX, gridY, gridZ, num_warps, threads_per_warp,
-                     shared_memory, stream, kernel, global_scratch,
-                     profile_scratch, num_params, params, extractor_data);
+                     shared_memory, stream, kernel, launch_cooperative_grid,
+                     global_scratch, profile_scratch, num_params, params,
+                     extractor_data);
   Py_END_ALLOW_THREADS;
 
   if (PyErr_Occurred()) {

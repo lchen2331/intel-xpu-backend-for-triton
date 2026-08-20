@@ -15,6 +15,7 @@ from triton import knobs
 import triton
 from triton.runtime.build import _build, platform_key, _load_module_from_path
 from triton.runtime.cache import get_cache_manager
+from triton.runtime.errors import OutOfResources
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, decompose_descriptor
 from triton.backends.driver import expand_signature, wrap_handle_tensordesc_impl
@@ -260,7 +261,7 @@ class SpirvUtils:
     def __init__(self, cache_path: str):
         self.shared_library = ctypes.PyDLL(cache_path)
         methods = ("init_devices", "load_binary", "wait_on_sycl_queue", "sycl_queue_memset", "launch",
-                   "build_signature_metadata")
+                   "build_signature_metadata", "get_max_cooperative_group_count")
         for method in methods:
             getattr(self.shared_library, method).restype = ctypes.py_object
             getattr(self.shared_library, method).argtypes = (ctypes.py_object, )
@@ -285,6 +286,9 @@ class SpirvUtils:
     def launch(self, *args):
         # the same reason as for `load_binary`
         return self.shared_library.launch(args)
+
+    def get_max_cooperative_group_count(self, *args):
+        return self.shared_library.get_max_cooperative_group_count(args)
 
     def load_binary(self, *args):
         # if we don't use parameter passing in this way,
@@ -462,6 +466,7 @@ class XPUUtils(object):
         self.sycl_queue_memset = mod.sycl_queue_memset
         self.unload_module = lambda module: None
         self.launch = mod.launch
+        self.get_max_cooperative_group_count = mod.get_max_cooperative_group_count
         self.build_signature_metadata = mod.build_signature_metadata
         self._initialized = True
 
@@ -625,6 +630,11 @@ class XPULauncher(object):
         self.arg_annotations = annotate_arguments(expanded_signature)
         self.kernel_signature = make_kernel_signature(expanded_signature)
         self.launch = wrap_handle_tensordesc(launcher, signature, tensordesc_meta=[])
+        self.launch_cooperative_grid = metadata.launch_cooperative_grid
+        self.num_warps = metadata.num_warps
+        self.threads_per_warp = metadata.threads_per_warp
+        self.shared = metadata.shared
+        self._max_cooperative_group_counts = {}
 
         # Serialize KernelArguments for SPIR-V Runner
         self.serialize_kernel_args = knobs.intel.enable_dump_spirv_kernel_args
@@ -697,8 +707,32 @@ class XPULauncher(object):
             self._dump_launch_params((gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata,
                                       launch_enter_hook, launch_exit_hook, *args), self.constants, self.signature)
 
-        self.launch(gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
-                    launch_exit_hook, self.arg_annotations, self.kernel_signature, args)
+        if self.launch_cooperative_grid:
+            max_groups = self.get_max_cooperative_group_count(stream, function)
+            grid_groups = gridX * gridY * gridZ
+            if grid_groups > max_groups:
+                raise OutOfResources(
+                    grid_groups,
+                    max_groups,
+                    "cooperative grid groups (invalid configuration)",
+                )
+
+        self.launch(gridX, gridY, gridZ, stream, function, self.launch_cooperative_grid, kernel_metadata,
+                    launch_metadata, launch_enter_hook, launch_exit_hook, self.arg_annotations, self.kernel_signature,
+                    args)
+
+    def get_max_cooperative_group_count(self, stream, function):
+        """Return the safe cooperative grid size for this compiled kernel."""
+        if function not in self._max_cooperative_group_counts:
+            self._max_cooperative_group_counts[function] = (
+                triton.runtime.driver.active.utils.get_max_cooperative_group_count(
+                    stream,
+                    function,
+                    self.num_warps,
+                    self.threads_per_warp,
+                    self.shared,
+                ))
+        return self._max_cooperative_group_counts[function]
 
 
 class XPUDriver(DriverBase):
